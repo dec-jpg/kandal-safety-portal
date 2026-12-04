@@ -1,5 +1,6 @@
 // Tresor feed: a read-only summary of this portal for Safety Simplified's Tresor dashboard.
-// Locked with TRESOR_KEY (set on Railway); nothing here is reachable without it.
+// Locked with TRESOR_KEY (set on Railway); nothing here is reachable without it. The same key signs the
+// pass that lets Safety Simplified staff in from Tresor (see /enter below).
 const express = require('express');
 const crypto = require('crypto');
 const { q } = require('../lib/db');
@@ -7,6 +8,40 @@ const client = require('../lib/client');
 
 const r = express.Router();
 const EXPIRING_DAYS = 30;
+
+// ---- Entry from Tresor: Safety Simplified staff come in from their Tresor dashboard without a second login. ----
+// Tresor hands the browser a pass signed with TRESOR_KEY: who it is, which portal it is for, good for one minute
+// and for one use. A good pass logs that person in here under their own name with Safety Simplified (owner) access.
+// They have no password on this portal, so Tresor is the only way in for them.
+const { setSession } = require('../lib/auth');
+const used = new Map(); // pass ids already spent, kept until they would have run out anyway
+const page = (res, status, title, text) => res.status(status).type('html').send(`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title></head>
+<body style="font-family:system-ui,sans-serif;background:#f4f1ea;color:#18201b;display:grid;place-items:center;min-height:100vh;margin:0"><div style="background:#fff;border:1px solid #e2ddd2;border-radius:16px;padding:2rem;max-width:420px"><h1 style="font-size:1.2rem;margin:0 0 .5rem">${title}</h1><p style="margin:0;color:#4b5550">${text}</p></div></body></html>`);
+function readPass(pass, host) {
+  const key = process.env.TRESOR_KEY;
+  if (!key || typeof pass !== 'string' || !pass.includes('.')) return null;
+  const [body, mac] = pass.split('.');
+  const want = crypto.createHmac('sha256', key).update('tresor-pass.' + body).digest('base64url');
+  const a = Buffer.from(String(mac)), b = Buffer.from(want);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  let p; try { p = JSON.parse(Buffer.from(body, 'base64url').toString()); } catch { return null; }
+  if (!p || typeof p.email !== 'string' || typeof p.name !== 'string' || typeof p.id !== 'string') return null;
+  if (!p.exp || p.exp < Date.now() || p.exp > Date.now() + 5 * 60 * 1000) return null;
+  if (String(p.aud || '').toLowerCase() !== String(host || '').toLowerCase()) return null; // a pass made for another portal
+  return p;
+}
+r.post('/enter', express.urlencoded({ extended: false, limit: '4kb' }), async (req, res) => {
+  const p = readPass((req.body || {}).pass, req.get('host'));
+  for (const [id, exp] of used) if (exp < Date.now()) used.delete(id);
+  if (!p || used.has(p.id)) return page(res, 401, 'That did not work', 'This way in lasts a minute and works once. Go back to Tresor and open the portal again.');
+  used.set(p.id, p.exp);
+  const email = p.email.trim().toLowerCase().slice(0, 160), name = p.name.trim().slice(0, 100) || email;
+  const u = (await q(`INSERT INTO users (name, email, password_hash, role) VALUES ($1, $2, $3, 'owner')
+      ON CONFLICT (email) DO UPDATE SET role = 'owner', active = TRUE RETURNING id, name`, [`${name} (Safety Simplified)`, email, '!tresor:' + crypto.randomBytes(16).toString('hex')])).rows[0];
+  console.log('Tresor entry:', u.name, email);
+  setSession(res, u);
+  res.redirect(303, '/admin');
+});
 
 r.use((req, res, next) => {
   const key = process.env.TRESOR_KEY, given = req.get('x-tresor-key') || '';
